@@ -68,6 +68,8 @@ export { deliverText, installResultDelivery, installTaskPanel, type TaskPanelOpt
 export { createWebFetchTool, createWebSearchTool, createWebTools } from "./web-tools.js";
 export type {
   AgentOptions,
+  HostGlobals,
+  HostGlobalValue,
   JournalEntry,
   SharedRuntime,
   WorkflowMeta,

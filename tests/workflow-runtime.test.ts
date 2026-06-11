@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { AgentUsage } from "../src/agent.js";
+import { WorkflowError, WorkflowErrorCode } from "../src/errors.js";
 import { type JournalEntry, runWorkflow } from "../src/workflow.js";
 
 /** Agent runner that counts real invocations and echoes a per-call result. */
@@ -132,6 +133,79 @@ test("no declared phases => agent phase stays undefined (no synthetic phase)", a
     { agent: noop, persistLogs: false, onAgentStart: (e) => phases.push(e.phase) },
   );
   assert.deepEqual(phases, [undefined]);
+});
+
+test("hostGlobals exposes injected host functions to workflow JavaScript", async () => {
+  const events: Array<{ phase: string; message: string; sliceId: string }> = [];
+  const result = await runWorkflow<{ count: number; sliceId: string }>(
+    `export const meta = { name: 'host_globals', description: 'host globals' }
+     await cook.progress({ phase: 'Plan', message: args.message, sliceId: args.sliceId })
+     return { count: cook.events.length, sliceId: cook.events[0].sliceId }`,
+    {
+      args: { message: "ready", sliceId: "S1" },
+      hostGlobals: {
+        cook: {
+          events,
+          progress(event: { phase: string; message: string; sliceId: string }) {
+            events.push(event);
+          },
+        },
+      },
+      persistLogs: false,
+    } as any,
+  );
+
+  assert.equal(JSON.stringify(events), JSON.stringify([{ phase: "Plan", message: "ready", sliceId: "S1" }]));
+  assert.equal(JSON.stringify(result.result), JSON.stringify({ count: 1, sliceId: "S1" }));
+});
+
+test("hostGlobals rejects reserved workflow global names", async () => {
+  await assert.rejects(
+    () =>
+      runWorkflow(
+        `export const meta = { name: 'bad_reserved', description: 'bad reserved' }
+         return 1`,
+        { hostGlobals: { agent: {} }, persistLogs: false } as any,
+      ),
+    (error: unknown) =>
+      error instanceof WorkflowError &&
+      error.code === WorkflowErrorCode.SCRIPT_VALIDATION_ERROR &&
+      /reserved workflow global/i.test(error.message),
+  );
+});
+
+test("hostGlobals rejects invalid JavaScript identifier names", async () => {
+  await assert.rejects(
+    () =>
+      runWorkflow(
+        `export const meta = { name: 'bad_identifier', description: 'bad identifier' }
+         return 1`,
+        { hostGlobals: { "not-valid": {} }, persistLogs: false } as any,
+      ),
+    (error: unknown) =>
+      error instanceof WorkflowError &&
+      error.code === WorkflowErrorCode.SCRIPT_VALIDATION_ERROR &&
+      /valid JavaScript identifier/i.test(error.message),
+  );
+});
+
+test("hostGlobals shallow-freezes injected object values", async () => {
+  const result = await runWorkflow<{ frozen: boolean; rootMutationBlocked: boolean; nestedMutable: boolean }>(
+    `export const meta = { name: 'host_freeze', description: 'host freeze' }
+     let rootMutationBlocked = false
+     try { cook.added = true } catch { rootMutationBlocked = true }
+     cook.nested.added = true
+     return { frozen: Object.isFrozen(cook), rootMutationBlocked, nestedMutable: cook.nested.added === true }`,
+    {
+      hostGlobals: { cook: { nested: {} } },
+      persistLogs: false,
+    } as any,
+  );
+
+  assert.equal(
+    JSON.stringify(result.result),
+    JSON.stringify({ frozen: true, rootMutationBlocked: true, nestedMutable: true }),
+  );
 });
 
 test("runWorkflow routes models: explicit opts.model > phase model > default", async () => {

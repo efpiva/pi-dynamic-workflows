@@ -54,6 +54,9 @@ export interface SharedRuntime {
   depth: number;
 }
 
+export type HostGlobalValue = unknown;
+export type HostGlobals = Record<string, HostGlobalValue>;
+
 export interface WorkflowRunOptions extends WorkflowAgentOptions {
   args?: unknown;
   agent?: Pick<WorkflowAgent, "run">;
@@ -86,6 +89,8 @@ export interface WorkflowRunOptions extends WorkflowAgentOptions {
   sharedRuntime?: SharedRuntime;
   /** Resolve a saved-workflow name to its script, enabling `workflow('name', args)`. */
   loadSavedWorkflow?: (name: string) => string | undefined;
+  /** Trusted host-provided globals exposed to the workflow script. */
+  hostGlobals?: HostGlobals;
   /**
    * Ask the human a checkpoint() question and resolve to their reply. Threaded from
    * a UI-bearing tool context. Absent => headless: checkpoint() takes its declared
@@ -220,6 +225,53 @@ const DETERMINISM_BLOCKLIST = /\bDate\s*\.\s*now\b|\bMath\s*\.\s*random\b|\bnew\
  * script could bypass this. The guard is best-effort against ACCIDENTAL
  * nondeterminism from trusted (user / guided-LLM) scripts, not a security wall.
  */
+const RESERVED_WORKFLOW_GLOBALS = new Set([
+  "agent",
+  "parallel",
+  "pipeline",
+  "workflow",
+  "verify",
+  "judgePanel",
+  "loopUntilDry",
+  "completenessCheck",
+  "retry",
+  "gate",
+  "checkpoint",
+  "log",
+  "phase",
+  "args",
+  "cwd",
+  "process",
+  "budget",
+  "console",
+]);
+
+const IDENTIFIER_NAME = /^[$A-Z_a-z][$\w]*$/;
+
+function prepareHostGlobals(hostGlobals: HostGlobals | undefined): HostGlobals {
+  if (!hostGlobals) return {};
+  const prepared: HostGlobals = {};
+  for (const [name, value] of Object.entries(hostGlobals)) {
+    if (!IDENTIFIER_NAME.test(name)) {
+      throw new WorkflowError(
+        `hostGlobals key "${name}" must be a valid JavaScript identifier`,
+        WorkflowErrorCode.SCRIPT_VALIDATION_ERROR,
+        { recoverable: false },
+      );
+    }
+    if (RESERVED_WORKFLOW_GLOBALS.has(name)) {
+      throw new WorkflowError(
+        `hostGlobals key "${name}" conflicts with a reserved workflow global`,
+        WorkflowErrorCode.SCRIPT_VALIDATION_ERROR,
+        { recoverable: false },
+      );
+    }
+    prepared[name] =
+      value !== null && (typeof value === "object" || typeof value === "function") ? Object.freeze(value) : value;
+  }
+  return prepared;
+}
+
 const DETERMINISM_PRELUDE = [
   '"use strict";',
   'Math.random = () => { throw new Error("Math.random() is unavailable in a workflow (it breaks resume); pass randomness via args or vary by index"); };',
@@ -799,6 +851,7 @@ export async function runWorkflow<T = unknown>(
   };
 
   const context = vm.createContext({
+    ...prepareHostGlobals(options.hostGlobals),
     agent,
     parallel,
     pipeline,
