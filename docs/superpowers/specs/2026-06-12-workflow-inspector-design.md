@@ -49,6 +49,8 @@ This design intentionally aims to surpass Claude Code's workflow visibility by a
 
 The existing below-editor task panel remains as a compact index of active runs. It should show enough information to answer “is anything running and does it need attention?” without becoming the primary detail view.
 
+If the full `/workflows` navigator overlay is opened while the inspector is visible, `/workflows` takes focus and visual precedence. When the navigator closes, the inspector may remain visible but should return to its previous focused/unfocused state.
+
 Example:
 
 ```text
@@ -56,8 +58,10 @@ Workflows running (3):
   ◆ launch_ultra_goal 6/7 · Reconcile · last 42s · idle?
   ◆ auth_audit 12/30 · Review · active
   ⏸ migration_plan 4/10 · Paused
-  Alt+W focus inspector · x close · /workflows full navigator
+  Alt+W focus inspector · /workflows full navigator
 ```
+
+`Alt+W` is a global Pi shortcut registered by the extension, not a key handled by this display-only widget.
 
 ### Pinned Workflow Inspector
 
@@ -83,7 +87,7 @@ Sections:
 
 ### Multi-run behavior
 
-The active-run rail sorts runs by attention:
+The active-run rail uses the same session-scoped run list as the existing navigator/task panel and sorts runs by attention:
 
 1. blocked, stuck, errored, or approval-needed
 2. running
@@ -98,8 +102,10 @@ Default focus stays in the main Pi editor/session. The inspector does not steal 
 
 Global/proposed keys:
 
-- `Alt+W`: focus/unfocus or reopen Workflow Inspector
+- `Alt+W`: when the main editor owns input, focus or reopen Workflow Inspector via a global Pi shortcut
 - `/workflows`: open existing full navigator
+
+When the inspector already owns input, `Alt+W` is handled by the inspector component itself and unfocuses back to the main editor. `Esc` has the same focus-return behavior after backing out of deeper inspector views.
 
 When inspector is focused:
 
@@ -117,8 +123,8 @@ When inspector is focused:
 The inspector title/border should clearly show focus state, for example:
 
 ```text
-Workflow Inspector [focused: Esc back]
-Workflow Inspector [live · Alt+W focus · x close]
+Workflow Inspector [focused: Esc back · Alt+W unfocus · q close]
+Workflow Inspector [live · Alt+W focus · q close]
 ```
 
 ### Close and reopen behavior
@@ -166,8 +172,15 @@ type WorkflowEvent = {
   title?: string;
   message: string;
   data?: unknown;
+  replayKey?: string;
 };
+
+type WorkflowEventInput = Omit<WorkflowEvent, "id" | "runId" | "timestamp">;
 ```
+
+Events are host-authored. Workflow scripts and runtime callbacks provide `WorkflowEventInput`; the manager stamps `id`, `runId`, and `timestamp` outside the deterministic VM. Event IDs should be monotonic per run so they do not require `Date.now()` or randomness inside workflow scripts.
+
+`data` must be normalized and bounded by event constructors. Tool argument/result previews and arbitrary workflow-authored payloads should be capped and scrubbed before persistence or narrator prompts.
 
 ### Event sources
 
@@ -241,7 +254,7 @@ The UI derives:
 - narrator card from latest narrator event
 - current tool from latest open tool event per agent, when available
 
-### Persistence and capping
+### Persistence, capping, and privacy
 
 Add `events: WorkflowEvent[]` to persisted run state and live snapshots.
 
@@ -250,6 +263,23 @@ Event retention should be capped/compacted:
 - keep full event list for recent runs up to a safe limit
 - compact old/noisy tool events into summaries
 - always preserve high-value events: `progress`, `finding`, `watchdog`, `narrator`, `error`, `checkpoint`
+- debounce persistence or batch low-value tool events so high-frequency activity does not rewrite the full run JSON on every small event
+
+Persisted workflow runs already contain prompts/results. Events extend that persisted surface, so event constructors must avoid storing unbounded tool arguments, full tool results, secrets, or large arbitrary `data`. The narrator must use the scrubbed event view, and enabling narrator means workflow event content is sent to the configured model provider.
+
+### Resume semantics for events
+
+Resume must not duplicate events from the replayed prefix.
+
+On resume, the manager seeds the live snapshot from persisted events. The workflow runtime must distinguish replayed cached operations from live operations:
+
+- cached `agent()` results should still update ephemeral UI state as needed, but lifecycle event callbacks must carry a replay marker or be suppressed so the manager does not append duplicate `agent` events
+- workflow-authored `progress()` and `finding()` calls must go through a journal-aware event emitter, not a plain fire-and-forget callback
+- journal-aware events should have a deterministic `replayKey` derived from operation sequence, kind, phase, message, and bounded data
+- if a matching persisted event exists while replaying the unchanged prefix, reuse it and do not append
+- once the replay prefix misses, subsequent live operations append fresh events
+
+Changing only a progress/finding message may invalidate the event replay key for that event operation, but it should not force unrelated completed agents to re-run. This keeps observability deterministic without treating progress text as computation.
 
 ## Narrator design
 
@@ -301,11 +331,13 @@ Run the narrator only when useful:
 
 Defaults should be conservative:
 
-- enabled by default for ultracode/high-workflow runs
+- enabled by default for workflow runs launched under the project's high/ultra effort modes, and otherwise configurable
 - low frequency
 - skip if no new events
 - show “last summarized at …”
 - setting to disable narrator entirely
+
+The narrator runs outside the deterministic workflow VM, so its model, token usage, and cost must be tracked separately from the workflow's `budget`/agent token totals unless the implementation explicitly wires narrator usage into a separate host-side accounting field. The first implementation should either use the configured small tier or the session main model by explicit setting, and the UI should label narrator spend separately when available.
 
 If implementation size grows, narrator can ship after event/watchdog/inspector foundations.
 
@@ -315,15 +347,17 @@ The watchdog emits structured events. It never kills, pauses, restarts, or rewri
 
 ### Signals
 
-Initial signals:
+Initial v1 signals should use instrumentation that exists during a run:
 
 - no event from a running agent for N minutes
-- no token delta/tool event for N minutes when usage data is available
-- tool started without a matching tool-end for N minutes, if available
+- no live history/tool/text activity for N minutes
+- tool started without a matching tool-end for N minutes, if available from history snapshots
 - phase has running agents but no events across all agents
 - repeated recoverable errors/retries
-- budget/cost burn-rate threshold exceeded
-- agent count/budget near cap
+- run failed or entered an unrecoverable error state
+- agent count/budget near cap when those counters are available
+
+Token-delta and cost burn-rate warnings require mid-run usage sampling. Current agent usage is primarily finalized when an agent completes, so token-rate watchdogs should be treated as a later enhancement unless instrumentation is added.
 
 ### Severity
 
@@ -364,10 +398,11 @@ Actions remain user-controlled.
 
 Responsibilities:
 
-- define `WorkflowEvent`
-- create event IDs
-- normalize/cap event payloads
+- define `WorkflowEvent` and `WorkflowEventInput`
+- create monotonic host-authored event IDs
+- normalize, cap, and scrub event payloads
 - helper constructors for phase, agent, progress, finding, watchdog, narrator, checkpoint, and error events
+- provide replay-key helpers for journal-aware `progress()` and `finding()` events
 
 ### Extend `src/workflow.ts`
 
@@ -385,7 +420,7 @@ Add workflow globals:
 - `progress(messageOrStage, maybeMessage, data?)`
 - `finding(input)`
 
-Resume rule: replayed journal results should not duplicate old progress/finding events. Persisted events are reused for replayed calls; live calls append new events.
+`progress()` and `finding()` must route through the journal-aware event emitter described in “Resume semantics for events.” Replayed journal results and replayed workflow-authored events must not append duplicates; live suffix operations append fresh events.
 
 ### Extend `src/workflow-manager.ts`
 
@@ -393,7 +428,9 @@ Resume rule: replayed journal results should not duplicate old progress/finding 
 
 - assign run ID to events
 - stamp timestamp/id
-- cap event log
+- cap and scrub event log
+- seed events from persistence on resume
+- suppress duplicate appends for replayed-prefix events
 - persist events with the run
 - emit `workflowEvent` for live UI updates
 
@@ -416,11 +453,15 @@ Responsibilities:
 - stay visible but unfocused by default
 - support `Alt+W` focus/unfocus and close/hide
 - render active-run rail, narrator summary, stage tree, activity feed, and health/actions
+- reuse existing `/workflows` run/phase/agent derivation helpers where practical so the inspector and navigator do not drift
 
 Implementation should follow Pi TUI overlay patterns:
 
+- use `ctx.ui.custom({ overlay: true, overlayOptions: { anchor: "right-center", visible: ... }, onHandle })`
+- keep the overlay visible but unfocused by default with the overlay handle
+- register a global `Alt+W` shortcut through the extension API to focus/reopen when the editor owns input
+- handle `Alt+W` inside the focused inspector to unfocus back to the editor
 - right-center overlay anchor
-- visible but unfocused by default
 - clear focused/unfocused styling
 - responsive hidden state on narrow terminals
 - line-width-safe rendering
@@ -483,8 +524,10 @@ Candidate settings:
   },
   "narrator": {
     "enabled": true,
+    "model": "small",
     "minIntervalMs": 180000,
-    "onlyWhenEventsChanged": true
+    "onlyWhenEventsChanged": true,
+    "trackSpendSeparately": true
   }
 }
 ```
@@ -541,8 +584,9 @@ Candidate settings:
 ### Manager/runtime tests
 
 - phase/agent/log events are appended and persisted
-- resumed runs do not duplicate replayed events
-- `progress()` and `finding()` globals append events
+- resumed runs do not duplicate replayed lifecycle events from cached agents
+- resumed runs do not duplicate replayed-prefix `progress()` or `finding()` events
+- `progress()` and `finding()` globals append events during live execution
 - persisted runs reload with events intact
 
 ### UI render tests
@@ -564,7 +608,7 @@ Candidate settings:
 
 - run a small workflow that calls `progress()` and `finding()`
 - run a workflow with an intentionally slow agent to trigger watchdog
-- run an ultracode-like multi-phase workflow and verify narrator summaries are grounded
+- run a high/ultra-effort multi-phase workflow and verify narrator summaries are grounded
 
 ## Explicitly out of scope for first version
 
@@ -589,6 +633,12 @@ Mitigation: cap/compact noisy tool events and preserve meaningful progress, find
 Summaries can overstate progress.
 
 Mitigation: use only event/snapshot JSON, require evidence-based wording, and render raw evidence nearby.
+
+### Privacy and persisted event payloads
+
+Events can include tool previews, paths, findings, and workflow-authored data. Narrator prompts can transmit that event content to a model provider.
+
+Mitigation: scrub and cap payloads in event constructors, avoid full tool results by default, label narrator model/spend, and document that narrator uses event content.
 
 ### Panel stealing focus
 
