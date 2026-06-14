@@ -6,6 +6,8 @@ import {
   installResultDelivery,
   installTaskPanel,
   installWorkflowEditor,
+  installWorkflowInspector,
+  installWorkflowWatchdog,
   loadWorkflowSettings,
   registerAllSavedWorkflows,
   registerBuiltinWorkflows,
@@ -42,6 +44,8 @@ export default function extension(pi: ExtensionAPI) {
   // Backspace right after the word disarms it. Registers the `input` hook now;
   // the editor itself is installed once the UI is available (session_start).
   let editorInstalled = false;
+  let inspectorInstalled = false;
+  let watchdogInstalled = false;
 
   pi.on("session_start", (_event: unknown, ctx: ExtensionContext) => {
     const active = pi.getActiveTools();
@@ -63,6 +67,14 @@ export default function extension(pi: ExtensionAPI) {
     installResultDelivery(pi, manager);
     // Live "workflows running" panel below the input (focus + enter to open).
     installTaskPanel(pi, manager, ctx.ui, { storage, cwd });
+    if (!watchdogInstalled) {
+      installWorkflowWatchdog(manager);
+      watchdogInstalled = true;
+    }
+    if (!inspectorInstalled) {
+      installWorkflowInspector(pi, manager, ctx.ui);
+      inspectorInstalled = true;
+    }
     if (!editorInstalled) {
       installWorkflowEditor(pi, ctx.ui, effort, {
         settingsStore: {

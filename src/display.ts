@@ -2,6 +2,7 @@ import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import type { AgentHistoryEntry } from "./agent-history.js";
 import type { WorkflowErrorCode } from "./errors.js";
 import type { WorkflowMeta } from "./workflow.js";
+import type { WorkflowEvent, WorkflowEventKind } from "./workflow-events.js";
 
 export type WorkflowAgentStatus = "queued" | "running" | "done" | "error" | "skipped";
 
@@ -43,6 +44,7 @@ export interface WorkflowSnapshot {
     cacheRead?: number;
     cacheWrite?: number;
   };
+  events?: WorkflowEvent[];
   runId?: string;
 }
 
@@ -231,12 +233,43 @@ export function renderWorkflowLines(
     }
   }
 
+  const recentEvents = (snapshot.events ?? []).slice(-5);
+  if (recentEvents.length) {
+    lines.push(theme.fg("accent", "  Recent events"));
+    for (const event of recentEvents) {
+      lines.push(`    ${workflowEventIcon(event.kind)} ${formatWorkflowEvent(event)}`);
+    }
+  }
+
   return lines;
 }
 
 export function renderWorkflowText(snapshot: WorkflowSnapshot, completed = false): string {
   const header = completed ? "Workflow completed" : "Workflow running";
   return [header, ...renderWorkflowLines(snapshot)].join("\n");
+}
+
+function formatWorkflowEvent(event: WorkflowEvent): string {
+  const title = event.title ?? event.phase ?? event.kind;
+  const severity = event.severity && event.severity !== "info" ? ` ${event.severity}` : "";
+  const phase = event.phase && event.phase !== title ? ` [${event.phase}]` : "";
+  const message = event.message && event.message !== title ? ` — ${shorten(event.message, 96)}` : "";
+  return `${shorten(title, 48)}${severity}${phase}${message}`;
+}
+
+function workflowEventIcon(kind: WorkflowEventKind): string {
+  switch (kind) {
+    case "phase":
+      return "◇";
+    case "agent":
+      return "●";
+    case "finding":
+      return "!";
+    case "error":
+      return "✗";
+    default:
+      return "•";
+  }
 }
 
 function statusLine(snapshot: WorkflowSnapshot, completed: boolean): string {

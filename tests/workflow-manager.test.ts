@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import type { AgentUsage } from "../src/agent.js";
 import { WorkflowError, WorkflowErrorCode } from "../src/errors.js";
+import type { WorkflowEvent, WorkflowEventInput } from "../src/workflow-events.js";
 import { WorkflowManager } from "../src/workflow-manager.js";
 
 /** Agent runner that reports fixed usage so token accounting is exercised. */
@@ -61,10 +62,102 @@ function delayedAgent(delayMs: number, result: unknown = "slow") {
   };
 }
 
+function perCallDeferredAgent() {
+  const resolves: Array<(value: unknown) => void> = [];
+  let callIdx = 0;
+  return {
+    resolve(index: number, value: unknown = "done") {
+      resolves[index]?.(value);
+    },
+    runner: {
+      async run(_prompt: string, options?: { onUsage?: (u: AgentUsage) => void }) {
+        const index = callIdx++;
+        options?.onUsage?.({
+          input: 0,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          total: 0,
+          cost: 0,
+        });
+        return new Promise((resolve) => {
+          resolves[index] = resolve;
+        });
+      },
+    },
+  };
+}
+
+function persistedEvents(run: unknown): WorkflowEvent[] {
+  return ((run as { events?: WorkflowEvent[] } | undefined)?.events ?? []) as WorkflowEvent[];
+}
+
 const oneAgentScript = `export const meta = { name: 'tracked_demo', description: 'one agent' }
 phase('Work')
 const a = await agent('do it', { label: 'a' })
 return { a }`;
+
+const workflowAuthoredManagerScript = `export const meta = {
+  name: 'authored_events_demo',
+  description: 'workflow authored events',
+  phases: [{ title: 'Recon' }]
+}
+phase('Recon')
+progress('Recon', 'Comparing 6 worker reports', {
+  artifactPath: 'src/routes/x.ts',
+  token: 'tok_manager_secret_should_not_persist'
+})
+finding({
+  title: 'Auth gap',
+  message: 'Route X lacks an auth guard',
+  severity: 'high',
+  confidence: 'medium',
+  source: 'agent-4',
+  artifactPath: 'src/routes/x.ts',
+  data: { password: 'do-not-persist' }
+})
+const result = await agent('confirm the finding', { label: 'reviewer' })
+return { result }`;
+
+function workflowAuthoredReplayScript(options: { prefixProgress?: string; prefixFinding?: string } = {}): string {
+  const prefixProgress = options.prefixProgress ?? "Prefix progress";
+  const prefixFinding = options.prefixFinding ?? "Prefix finding";
+  return `export const meta = {
+  name: 'authored_replay_demo',
+  description: 'workflow authored event replay',
+  phases: [{ title: 'Recon' }]
+}
+phase('Recon')
+progress('Recon', ${JSON.stringify(prefixProgress)}, { artifactPath: 'src/prefix.ts' })
+const first = await agent('first unchanged work', { label: 'first' })
+finding({
+  title: 'Prefix finding',
+  message: ${JSON.stringify(prefixFinding)},
+  severity: 'medium',
+  confidence: 'high',
+  artifactPath: 'src/prefix.ts'
+})
+const second = await agent('second live work', { label: 'second' })
+progress('Recon', 'Live suffix progress', { artifactPath: 'src/suffix.ts' })
+return { first, second }`;
+}
+
+const phaseLogReplayScript = `export const meta = {
+  name: 'phase_log_replay_demo',
+  description: 'phase and log replay dedupe',
+  phases: [{ title: 'Replay Prefix' }, { title: 'After Cache Hit' }, { title: 'Live Suffix' }]
+}
+phase('Replay Prefix')
+log('prefix log before first agent')
+const first = await agent('first unchanged work', { label: 'first' })
+phase('After Cache Hit')
+log('prefix log after cached agent')
+const second = await agent('second live work', { label: 'second' })
+phase('Replay Prefix')
+log('prefix log before first agent')
+phase('Live Suffix')
+log('live suffix log after miss')
+return { first, second }`;
 
 /** Run each manager test with isolated cwd and HOME so workflow state is isolated. */
 function withTempCwd(fn: (cwd: string) => Promise<void>) {
@@ -107,6 +200,554 @@ test(
     assert.equal(runs[0].workflowName, "tracked_demo");
     assert.equal(runs[0].status, "completed");
     assert.equal(runs[0].tokenUsage?.total, 140, "token usage is persisted for the navigator");
+  }),
+);
+
+test(
+  "runSync appends, persists, and emits workflow events while preserving legacy manager events",
+  withTempCwd(async (cwd) => {
+    const manager = new WorkflowManager({ cwd, agent: fakeAgent({ input: 5, output: 5, total: 10 }) });
+    const emittedWorkflowEvents: WorkflowEvent[] = [];
+    const legacyEvents: string[] = [];
+    manager.on("workflowEvent", (event: WorkflowEvent) => emittedWorkflowEvents.push(event));
+    for (const eventName of ["phase", "log", "agentStart", "agentEnd"]) {
+      manager.on(eventName, () => legacyEvents.push(eventName));
+    }
+
+    const script = `export const meta = { name: 'eventful_demo', description: 'events' }
+phase('Plan')
+log('preparing slice one')
+const result = await agent('inspect the plan', { label: 'scout' })
+return { result }`;
+
+    await manager.runSync(script);
+
+    const run = manager.listRuns().find((candidate) => candidate.workflowName === "eventful_demo");
+    const events = persistedEvents(run);
+    assert.ok(events.length >= 4, "phase/log/agent lifecycle events are persisted with the run");
+    assert.ok(emittedWorkflowEvents.length >= 4, "live workflowEvent notifications are emitted for UI consumers");
+    assert.ok(
+      events.every((event) => event.runId === run?.runId),
+      "manager stamps the active runId on every event",
+    );
+    assert.equal(new Set(events.map((event) => event.id)).size, events.length, "event IDs are unique per run");
+    assert.ok(
+      events.every((event) => Number.isFinite(event.timestamp)),
+      "manager stamps numeric host timestamps",
+    );
+    assert.ok(
+      events.some((event) => event.kind === "phase" && event.phase === "Plan"),
+      "phase events enter the feed",
+    );
+    assert.ok(
+      events.some((event) => event.kind === "progress" && event.message.includes("preparing slice one")),
+      "log() messages become progress events",
+    );
+    assert.ok(
+      events.some(
+        (event) => event.kind === "agent" && event.title === "scout" && /start|running|queued/i.test(event.message),
+      ),
+      "agent start lifecycle events enter the feed",
+    );
+    assert.ok(
+      events.some(
+        (event) => event.kind === "agent" && event.title === "scout" && /done|complete|success/i.test(event.message),
+      ),
+      "agent completion lifecycle events enter the feed",
+    );
+    for (const expectedLegacyEvent of ["phase", "log", "agentStart", "agentEnd"]) {
+      assert.ok(
+        legacyEvents.includes(expectedLegacyEvent),
+        `${expectedLegacyEvent} legacy emitter behavior is preserved`,
+      );
+    }
+  }),
+);
+
+test(
+  "runSync routes workflow-authored progress/finding through manager stamping, persistence, and workflowEvent emission",
+  withTempCwd(async (cwd) => {
+    const manager = new WorkflowManager({ cwd, agent: fakeAgent({ input: 5, output: 5, total: 10 }) });
+    manager.on("error", () => {});
+    const emittedWorkflowEvents: WorkflowEvent[] = [];
+    const legacyEvents: string[] = [];
+    manager.on("workflowEvent", (event: WorkflowEvent) => emittedWorkflowEvents.push(event));
+    for (const eventName of ["phase", "agentStart", "agentEnd"]) {
+      manager.on(eventName, () => legacyEvents.push(eventName));
+    }
+
+    const result = await manager.runSync(workflowAuthoredManagerScript);
+
+    assert.equal(result.agentCount, 1, "workflow-authored events must not consume agent slots");
+    assert.equal(result.tokenUsage?.total, 10, "workflow-authored events must not spend tokens");
+    const run = manager.listRuns().find((candidate) => candidate.workflowName === "authored_events_demo");
+    assert.deepEqual(
+      run?.journal?.map((entry) => entry.index),
+      [0],
+      "event calls do not add agent journal entries",
+    );
+
+    const events = persistedEvents(run);
+    const progressEvent = events.find(
+      (event) => event.kind === "progress" && event.message === "Comparing 6 worker reports",
+    );
+    const findingEvent = events.find(
+      (event) => event.kind === "finding" && event.title === "Auth gap" && event.message.includes("auth guard"),
+    );
+
+    assert.ok(progressEvent, "workflow-authored progress events are persisted");
+    assert.ok(findingEvent, "workflow-authored finding events are persisted");
+    for (const event of [progressEvent, findingEvent]) {
+      assert.equal(event?.runId, run?.runId, "manager owns runId stamping");
+      assert.match(event?.id ?? "", new RegExp(`^${run?.runId}:\\d{6}$`), "manager owns event id stamping");
+      assert.ok(Number.isFinite(event?.timestamp), "manager owns timestamp stamping");
+      assert.ok(event?.replayKey, "persisted workflow-authored events keep deterministic replay keys");
+    }
+    assert.equal(progressEvent?.phase, "Recon");
+    assert.equal(findingEvent?.phase, "Recon");
+    assert.equal(findingEvent?.severity, "warning", "high finding severity maps to warning attention");
+    assert.doesNotMatch(JSON.stringify([progressEvent?.data, findingEvent?.data]), /tok_manager_secret|do-not-persist/);
+    assert.ok(
+      emittedWorkflowEvents.some((event) => event.id === progressEvent?.id) &&
+        emittedWorkflowEvents.some((event) => event.id === findingEvent?.id),
+      "manager emits live workflowEvent notifications for workflow-authored events",
+    );
+    for (const expectedLegacyEvent of ["phase", "agentStart", "agentEnd"]) {
+      assert.ok(
+        legacyEvents.includes(expectedLegacyEvent),
+        `${expectedLegacyEvent} legacy emitter behavior is preserved`,
+      );
+    }
+  }),
+);
+
+test(
+  "appendHostWorkflowEvent appends, persists, and emits host-authored watchdog events",
+  withTempCwd(async (cwd) => {
+    const da = deferredAgent();
+    const manager = new WorkflowManager({ cwd, agent: da.runner });
+    manager.on("error", () => {});
+    const emittedWorkflowEvents: WorkflowEvent[] = [];
+    manager.on("workflowEvent", (event: WorkflowEvent) => emittedWorkflowEvents.push(event));
+
+    const { runId, promise } = manager.startInBackground(oneAgentScript);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    try {
+      const appendHostWorkflowEvent = (
+        manager as unknown as {
+          appendHostWorkflowEvent?: (runId: string, input: WorkflowEventInput) => WorkflowEvent;
+        }
+      ).appendHostWorkflowEvent;
+      assert.equal(
+        typeof appendHostWorkflowEvent,
+        "function",
+        "manager exposes a narrow host-authored event append path for watchdog checks",
+      );
+
+      const append = appendHostWorkflowEvent as (runId: string, input: WorkflowEventInput) => WorkflowEvent;
+      const event = append.call(manager, runId, {
+        kind: "watchdog",
+        severity: "warning",
+        title: "Possible agent inactivity",
+        message: "Possible stall: agent a has emitted no workflow/history activity for 10m.",
+        data: {
+          signal: "agent-idle",
+          agentId: 1,
+          ageMs: 10 * 60_000,
+          thresholdMs: 10 * 60_000,
+          suggestedActions: ["focus-inspector", "open-workflows", "wait"],
+        },
+        replayKey: "watchdog:run:agent-idle:1:window-1",
+      });
+
+      assert.equal(event.kind, "watchdog");
+      assert.equal(event.runId, runId, "manager owns runId stamping for watchdog events");
+      assert.match(event.id, new RegExp(`^${runId}:\\d{6}$`), "manager owns monotonic event IDs");
+      assert.ok(Number.isFinite(event.timestamp), "manager owns host timestamps");
+      assert.equal(event.severity, "warning");
+
+      const liveEvents = manager.getRun(runId)?.snapshot.events ?? [];
+      const persisted = manager.listRuns().find((candidate) => candidate.runId === runId);
+      assert.ok(
+        liveEvents.some((candidate) => candidate.id === event.id),
+        "live snapshot includes watchdog event",
+      );
+      assert.ok(
+        persistedEvents(persisted).some((candidate) => candidate.id === event.id),
+        "persistence includes watchdog event",
+      );
+      assert.ok(
+        emittedWorkflowEvents.some((candidate) => candidate.id === event.id),
+        "workflowEvent is emitted for existing inspector/task-panel consumers",
+      );
+      assert.ok(
+        persistedEvents(persisted).some((candidate) => candidate.kind === "agent" && candidate.title === "a"),
+        "host-authored watchdog append preserves existing lifecycle events",
+      );
+      assert.equal(manager.getRun(runId)?.status, "running", "append path does not pause/stop/restart the run");
+    } finally {
+      manager.stop(runId);
+      da.resolve("aborted");
+      await promise.catch(() => {});
+    }
+  }),
+);
+
+test(
+  "appendHostWorkflowEvent appends, persists, and emits host-authored narrator events",
+  withTempCwd(async (cwd) => {
+    const da = deferredAgent();
+    const manager = new WorkflowManager({ cwd, agent: da.runner });
+    manager.on("error", () => {});
+    const emittedWorkflowEvents: WorkflowEvent[] = [];
+    manager.on("workflowEvent", (event: WorkflowEvent) => emittedWorkflowEvents.push(event));
+
+    const { runId, promise } = manager.startInBackground(oneAgentScript);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    try {
+      const appendHostWorkflowEvent = (
+        manager as unknown as {
+          appendHostWorkflowEvent?: (runId: string, input: WorkflowEventInput) => WorkflowEvent | undefined;
+        }
+      ).appendHostWorkflowEvent;
+      assert.equal(
+        typeof appendHostWorkflowEvent,
+        "function",
+        "manager exposes a narrow host-authored event append path for narrator summaries",
+      );
+
+      const append = appendHostWorkflowEvent as (runId: string, input: WorkflowEventInput) => WorkflowEvent | undefined;
+      const event = append.call(manager, runId, {
+        kind: "narrator",
+        severity: "info",
+        title: "Narrator summary",
+        message: "Work is running; the only risk evidence is a recent watchdog warning.",
+        data: {
+          narratorTrigger: "manual-refresh",
+          narratorModel: "fake/small-narrator",
+          narratorUsage: { input: 12, output: 8, total: 20 },
+          narratorCostUsd: 0.001,
+          sourceEventIds: [`${runId}:000001`],
+        },
+        replayKey: "narrator:manual-refresh:run:000001",
+      });
+
+      assert.ok(event, "manager should accept narrator as host-authored workflow evidence");
+      assert.equal(event.kind, "narrator");
+      assert.equal(event.runId, runId, "manager owns runId stamping for narrator events");
+      assert.match(event.id, new RegExp(`^${runId}:\\d{6}$`), "manager owns monotonic event IDs");
+      assert.ok(Number.isFinite(event.timestamp), "manager owns host timestamps");
+
+      const liveEvents = manager.getRun(runId)?.snapshot.events ?? [];
+      const persisted = manager.listRuns().find((candidate) => candidate.runId === runId);
+      assert.ok(
+        liveEvents.some((candidate) => candidate.id === event.id),
+        "live snapshot includes narrator event",
+      );
+      assert.ok(
+        persistedEvents(persisted).some((candidate) => candidate.id === event.id),
+        "persistence includes narrator event",
+      );
+      assert.ok(
+        emittedWorkflowEvents.some((candidate) => candidate.id === event.id),
+        "workflowEvent is emitted for existing inspector/task-panel consumers",
+      );
+      assert.equal(
+        manager.getRun(runId)?.status,
+        "running",
+        "narrator append path does not pause/stop/restart the run",
+      );
+    } finally {
+      manager.stop(runId);
+      da.resolve("aborted");
+      await promise.catch(() => {});
+    }
+  }),
+);
+
+test(
+  "resume suppresses duplicate replay-prefix authored events while appending live-suffix events",
+  withTempCwd(async (cwd) => {
+    const da = perCallDeferredAgent();
+    const manager = new WorkflowManager({ cwd, agent: da.runner });
+    manager.on("error", () => {});
+    const script = workflowAuthoredReplayScript();
+
+    const { runId, promise: originalPromise } = manager.startInBackground(script);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    da.resolve(0, "first-result");
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    const beforePause = manager.listRuns().find((run) => run.runId === runId);
+    const prefixProgressBefore = persistedEvents(beforePause).filter(
+      (event) => event.kind === "progress" && event.message === "Prefix progress",
+    ).length;
+    const prefixFindingBefore = persistedEvents(beforePause).filter(
+      (event) => event.kind === "finding" && event.title === "Prefix finding",
+    ).length;
+    const firstAgentEventsBefore = persistedEvents(beforePause).filter(
+      (event) => event.kind === "agent" && event.title === "first",
+    ).length;
+
+    assert.equal(manager.pause(runId), true, "pause should preserve persisted prefix events and first-agent journal");
+    da.resolve(1, "second-aborted");
+    await originalPromise.catch(() => {});
+
+    assert.equal(await manager.resume(runId), true, "resume should replay prefix and run live suffix");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const replayedSnapshot = manager.getRun(runId)?.snapshot;
+    assert.ok(
+      replayedSnapshot?.agents.some((agent) => agent.label === "first" && agent.status === "done"),
+      "cached first agent still updates ephemeral UI during replay",
+    );
+
+    da.resolve(2, "second-result");
+    await new Promise((resolve) => setTimeout(resolve, 80));
+
+    const finalRun = manager.listRuns().find((run) => run.runId === runId);
+    const finalEvents = persistedEvents(finalRun);
+    assert.equal(
+      finalEvents.filter((event) => event.kind === "progress" && event.message === "Prefix progress").length,
+      prefixProgressBefore,
+      "matching replay-prefix progress() events are not duplicated",
+    );
+    assert.equal(
+      finalEvents.filter((event) => event.kind === "finding" && event.title === "Prefix finding").length,
+      prefixFindingBefore,
+      "matching replay-prefix finding() events are not duplicated",
+    );
+    assert.equal(
+      finalEvents.filter((event) => event.kind === "agent" && event.title === "first").length,
+      firstAgentEventsBefore,
+      "cached agent lifecycle events remain deduped during replay",
+    );
+    assert.ok(
+      finalEvents.some((event) => event.kind === "progress" && event.message === "Live suffix progress"),
+      "events after the first live miss append normally",
+    );
+    assert.ok(
+      finalEvents.some(
+        (event) => event.kind === "agent" && event.title === "second" && /done|complete|success/i.test(event.message),
+      ),
+      "live suffix agents continue to append normal completion events after replay",
+    );
+  }),
+);
+
+test(
+  "resume suppresses duplicate replay-prefix phase and log events while appending live suffix events",
+  withTempCwd(async (cwd) => {
+    const da = perCallDeferredAgent();
+    const manager = new WorkflowManager({ cwd, agent: da.runner });
+    manager.on("error", () => {});
+
+    const { runId, promise: originalPromise } = manager.startInBackground(phaseLogReplayScript);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    da.resolve(0, "first-result");
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    const beforePause = manager.listRuns().find((run) => run.runId === runId);
+    const replayPrefixPhaseBefore = persistedEvents(beforePause).filter(
+      (event) => event.kind === "phase" && event.phase === "Replay Prefix",
+    ).length;
+    const afterCacheHitPhaseBefore = persistedEvents(beforePause).filter(
+      (event) => event.kind === "phase" && event.phase === "After Cache Hit",
+    ).length;
+    const prefixLogBefore = persistedEvents(beforePause).filter(
+      (event) =>
+        event.kind === "progress" &&
+        (event.data as { source?: unknown } | undefined)?.source === "log" &&
+        event.message.startsWith("prefix log"),
+    ).length;
+    const firstAgentEventsBefore = persistedEvents(beforePause).filter(
+      (event) => event.kind === "agent" && event.title === "first",
+    ).length;
+
+    assert.equal(replayPrefixPhaseBefore, 1, "the original prefix phase event is persisted before pause");
+    assert.equal(afterCacheHitPhaseBefore, 1, "phase() after a cached agent is still part of the replay prefix");
+    assert.equal(prefixLogBefore, 2, "the original prefix log-derived progress events are persisted before pause");
+    assert.equal(manager.pause(runId), true, "pause should preserve persisted prefix phase/log events");
+    da.resolve(1, "second-aborted");
+    await originalPromise.catch(() => {});
+
+    assert.equal(
+      await manager.resume(runId),
+      true,
+      "resume should replay prefix phase/log operations and run live suffix",
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const replayedSnapshot = manager.getRun(runId)?.snapshot;
+    assert.ok(
+      replayedSnapshot?.agents.some((agent) => agent.label === "first" && agent.status === "done"),
+      "cached first agent still updates ephemeral UI during replay",
+    );
+
+    da.resolve(2, "second-result");
+    await new Promise((resolve) => setTimeout(resolve, 80));
+
+    const finalRun = manager.listRuns().find((run) => run.runId === runId);
+    const finalEvents = persistedEvents(finalRun);
+    assert.equal(
+      finalEvents.filter((event) => event.kind === "phase" && event.phase === "Replay Prefix").length,
+      replayPrefixPhaseBefore + 1,
+      "matching replay-prefix phase() events are not duplicated, while a same-key live suffix phase appends",
+    );
+    assert.equal(
+      finalEvents.filter((event) => event.kind === "phase" && event.phase === "After Cache Hit").length,
+      afterCacheHitPhaseBefore,
+      "matching replay-prefix phase() events after a cached agent are not duplicated",
+    );
+    assert.equal(
+      finalEvents.filter(
+        (event) =>
+          event.kind === "progress" &&
+          (event.data as { source?: unknown } | undefined)?.source === "log" &&
+          event.message.startsWith("prefix log"),
+      ).length,
+      prefixLogBefore + 1,
+      "matching replay-prefix log()-derived progress events are not duplicated, while a same-key live suffix log appends",
+    );
+    assert.equal(
+      finalEvents.filter((event) => event.kind === "agent" && event.title === "first").length,
+      firstAgentEventsBefore,
+      "cached agent lifecycle events remain deduped during replay",
+    );
+    assert.ok(
+      finalEvents.some((event) => event.kind === "phase" && event.phase === "Live Suffix"),
+      "phase() after the first live miss appends normally",
+    );
+    assert.ok(
+      finalEvents.some(
+        (event) =>
+          event.kind === "progress" &&
+          (event.data as { source?: unknown } | undefined)?.source === "log" &&
+          event.message === "live suffix log after miss",
+      ),
+      "log() after the first live miss appends normally",
+    );
+  }),
+);
+
+test(
+  "resume appends changed authored replay keys without forcing unrelated cached agents to rerun",
+  withTempCwd(async (cwd) => {
+    const da = perCallDeferredAgent();
+    const manager = new WorkflowManager({ cwd, agent: da.runner });
+    manager.on("error", () => {});
+    const script = workflowAuthoredReplayScript({ prefixProgress: "Original prefix progress" });
+
+    const { runId, promise: originalPromise } = manager.startInBackground(script);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    da.resolve(0, "first-result");
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    const beforePause = manager.listRuns().find((run) => run.runId === runId);
+    const firstAgentEventsBefore = persistedEvents(beforePause).filter(
+      (event) => event.kind === "agent" && event.title === "first",
+    ).length;
+    assert.equal(manager.pause(runId), true, "pause should preserve the completed first-agent journal");
+    da.resolve(1, "second-aborted");
+    await originalPromise.catch(() => {});
+
+    const persistence = manager.getPersistence();
+    const persisted = persistence.load(runId);
+    assert.ok(persisted, "paused run should be persisted before editing the replay key");
+    persistence.save({
+      ...persisted,
+      script: workflowAuthoredReplayScript({ prefixProgress: "Edited prefix progress" }),
+      status: "paused",
+    });
+
+    assert.equal(await manager.resume(runId), true, "resume should accept a script edited only in progress text");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const replayedSnapshot = manager.getRun(runId)?.snapshot;
+    assert.ok(
+      replayedSnapshot?.agents.some((agent) => agent.label === "first" && agent.status === "done"),
+      "editing a progress replay key must not force the unrelated cached first agent to rerun",
+    );
+
+    da.resolve(2, "second-result");
+    await new Promise((resolve) => setTimeout(resolve, 80));
+
+    const finalRun = manager.listRuns().find((run) => run.runId === runId);
+    const finalEvents = persistedEvents(finalRun);
+    assert.ok(
+      finalEvents.some((event) => event.kind === "progress" && event.message === "Original prefix progress"),
+      "original prefix event remains in persisted history",
+    );
+    assert.ok(
+      finalEvents.some((event) => event.kind === "progress" && event.message === "Edited prefix progress"),
+      "changed progress replay key appends a fresh event instead of suppressing it",
+    );
+    assert.equal(
+      finalEvents.filter((event) => event.kind === "agent" && event.title === "first").length,
+      firstAgentEventsBefore,
+      "changed progress replay keys do not duplicate cached agent lifecycle events",
+    );
+    assert.ok(
+      finalEvents.some((event) => event.kind === "progress" && event.message === "Live suffix progress"),
+      "live suffix progress still appends after the first miss",
+    );
+  }),
+);
+
+test(
+  "resume replay updates ephemeral UI without appending duplicate persisted workflow events for cached agents",
+  withTempCwd(async (cwd) => {
+    const da = perCallDeferredAgent();
+    const manager = new WorkflowManager({ cwd, agent: da.runner });
+    manager.on("error", () => {});
+
+    const script = `export const meta = { name: 'dedupe_demo', description: 'event replay dedupe' }
+const a = await agent('first', { label: 'first' })
+const b = await agent('second', { label: 'second' })
+return { a, b }`;
+
+    const { runId, promise: originalPromise } = manager.startInBackground(script);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    da.resolve(0, "first-result");
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    const beforePause = manager.listRuns().find((run) => run.runId === runId);
+    const firstAgentEventsBeforePause = persistedEvents(beforePause).filter(
+      (event) => event.kind === "agent" && event.title === "first",
+    ).length;
+
+    assert.equal(manager.pause(runId), true, "pause should preserve the completed first-agent journal");
+    da.resolve(1, "second-aborted");
+    await originalPromise.catch(() => {});
+
+    assert.equal(await manager.resume(runId), true, "resume should replay cached prefix and run the live suffix");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const replayedSnapshot = manager.getRun(runId)?.snapshot;
+
+    da.resolve(2, "second-result");
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    const finalRun = manager.listRuns().find((run) => run.runId === runId);
+    const finalEvents = persistedEvents(finalRun);
+    const firstAgentEventsAfterResume = finalEvents.filter(
+      (event) => event.kind === "agent" && event.title === "first",
+    ).length;
+
+    assert.ok(firstAgentEventsBeforePause >= 2, "live first-agent start/end events are persisted before pause");
+    assert.ok(
+      replayedSnapshot?.agents.some((agent) => agent.label === "first" && agent.status === "done"),
+      "cached lifecycle callbacks still update ephemeral UI state during replay",
+    );
+    assert.equal(
+      firstAgentEventsAfterResume,
+      firstAgentEventsBeforePause,
+      "cached replay must not append duplicate persisted workflow events for the already-journaled first agent",
+    );
+    assert.ok(
+      finalEvents.some(
+        (event) => event.kind === "agent" && event.title === "second" && /done|complete|success/i.test(event.message),
+      ),
+      "live suffix agents continue to append normal completion events after replay",
+    );
   }),
 );
 

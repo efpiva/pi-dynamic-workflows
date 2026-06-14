@@ -6,8 +6,12 @@ import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { workflowProjectPaths } from "./workflow-paths.js";
 
+export interface WorkflowLogMetadata {
+  replayed?: boolean;
+}
+
 export interface WorkflowLogger {
-  log(message: string): void;
+  log(message: string, metadata?: WorkflowLogMetadata): void;
   error(message: string): void;
   warn(message: string): void;
   getLogs(): string[];
@@ -22,7 +26,7 @@ export interface WorkflowLoggerOptions {
   /** Whether to persist logs to disk. */
   persist?: boolean;
   /** Callback for each log entry. */
-  onLog?: (message: string) => void;
+  onLog?: (message: string, metadata?: WorkflowLogMetadata) => void;
 }
 
 export function createWorkflowLogger(options: WorkflowLoggerOptions = {}): WorkflowLogger {
@@ -33,11 +37,11 @@ export function createWorkflowLogger(options: WorkflowLoggerOptions = {}): Workf
   const runsDir = workflowProjectPaths(cwd).runsDir;
   let logFile: string | null = null;
 
-  const write = (level: string, message: string) => {
+  const write = (level: string, message: string, metadata?: WorkflowLogMetadata) => {
     const timestamp = new Date().toISOString();
     const entry = `[${timestamp}] [${level}] ${message}`;
     logs.push(entry);
-    options.onLog?.(message);
+    options.onLog?.(message, metadata);
 
     if (persistLogs && logFile) {
       try {
@@ -49,8 +53,8 @@ export function createWorkflowLogger(options: WorkflowLoggerOptions = {}): Workf
   };
 
   const logger: WorkflowLogger = {
-    log(message: string) {
-      write("INFO", message);
+    log(message: string, metadata?: WorkflowLogMetadata) {
+      write("INFO", message, metadata);
     },
     error(message: string) {
       write("ERROR", message);

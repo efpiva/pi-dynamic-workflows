@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { AgentUsage } from "../src/agent.js";
 import { type JournalEntry, runWorkflow } from "../src/workflow.js";
+import type { WorkflowEventInput } from "../src/workflow-events.js";
 
 /** Agent runner that counts real invocations and echoes a per-call result. */
 function countingAgent() {
@@ -39,6 +40,125 @@ const twoAgentScript = `export const meta = { name: 'usage_demo', description: '
 const a = await agent('first', { label: 'a' })
 const b = await agent('second', { label: 'b' })
 return { a, b }`;
+
+type RuntimeAuthoredWorkflowEvent = WorkflowEventInput & { replayed?: boolean };
+
+const authoredEventsScript = `export const meta = {
+  name: 'workflow_authored_events',
+  description: 'workflow-authored progress and findings',
+  phases: [{ title: 'Recon' }]
+}
+phase('Recon')
+progress('Starting reconnaissance')
+progress('Recon', 'Comparing 6 worker reports', {
+  artifactPath: 'src/routes/x.ts',
+  token: 'tok_runtime_secret_should_not_leak'
+})
+finding({
+  title: 'Auth gap',
+  message: 'Route X lacks an auth guard',
+  severity: 'high',
+  confidence: 'medium',
+  source: 'agent-4',
+  artifactPath: 'src/routes/x.ts',
+  data: { evidence: 'no guard call found', password: 'do-not-persist' }
+})
+const agentResult = await agent('confirm the finding', { label: 'reviewer' })
+return { agentResult }`;
+
+test("progress() and finding() globals emit narrow deterministic events without spending agent resources", async () => {
+  const events: RuntimeAuthoredWorkflowEvent[] = [];
+  const journal: JournalEntry[] = [];
+
+  const result = await runWorkflow<{ agentResult: string }>(authoredEventsScript, {
+    agent: fakeAgent({ input: 3, output: 4, total: 7, cost: 0.001 }, "agent-ok"),
+    persistLogs: false,
+    onEvent: (event: RuntimeAuthoredWorkflowEvent) => events.push(event),
+    onAgentJournal: (entry: JournalEntry) => journal.push(entry),
+  } as any);
+
+  assert.equal(result.result.agentResult, "agent-ok");
+  assert.equal(result.agentCount, 1, "progress()/finding() must not consume agent slots");
+  assert.equal(result.tokenUsage?.total, 7, "progress()/finding() must not spend tokens");
+  assert.deepEqual(
+    journal.map((entry) => entry.index),
+    [0],
+    "agent journal indexes start at 0 despite events",
+  );
+
+  assert.deepEqual(
+    events.map((event) => event.kind),
+    ["progress", "progress", "finding"],
+    "workflow-authored globals use a narrow event callback, not agent/log side effects",
+  );
+  for (const event of events) {
+    assert.equal("id" in event, false, "runtime callback payloads are not host-stamped with ids");
+    assert.equal("runId" in event, false, "runtime callback payloads are not host-stamped with run ids");
+    assert.equal("timestamp" in event, false, "runtime callback payloads are not host-stamped with timestamps");
+    assert.ok(event.replayKey, "workflow-authored events carry deterministic replay keys");
+    assert.doesNotMatch(
+      event.replayKey ?? "",
+      /run-|tok_runtime_secret_should_not_leak|\d{10,}/,
+      "replay keys must not depend on host ids, timestamps, or secrets",
+    );
+  }
+
+  assert.equal(events[0].phase, "Recon", "progress(message) inherits the current phase");
+  assert.equal(events[0].message, "Starting reconnaissance");
+  assert.equal(events[1].phase, "Recon");
+  assert.equal(events[1].title, "Recon");
+  assert.equal(events[1].message, "Comparing 6 worker reports");
+
+  const finding = events[2];
+  assert.equal(finding.phase, "Recon", "finding(input) inherits the current phase when omitted");
+  assert.equal(finding.title, "Auth gap");
+  assert.equal(finding.message, "Route X lacks an auth guard");
+  assert.equal(finding.severity, "warning", "high workflow-authored finding severity maps to warning attention");
+  const findingData = finding.data as Record<string, unknown>;
+  assert.equal(findingData.severity, "high");
+  assert.equal(findingData.confidence, "medium");
+  assert.equal(findingData.source, "agent-4");
+  assert.equal(findingData.artifactPath, "src/routes/x.ts");
+  assert.doesNotMatch(JSON.stringify(events), /tok_runtime_secret_should_not_leak|do-not-persist/);
+});
+
+function replayKeyScript(progressMessage: string): string {
+  return `export const meta = { name: 'event_replay_keys', description: 'progress replay keys' }
+phase('Recon')
+progress('Recon', ${JSON.stringify(progressMessage)}, { artifactPath: 'src/recon.ts' })
+const result = await agent('unchanged agent work', { label: 'stable' })
+return { result }`;
+}
+
+test("changing only a progress replay key does not force unrelated cached agents to re-run", async () => {
+  const first = countingAgent();
+  const journal: JournalEntry[] = [];
+  const firstEvents: RuntimeAuthoredWorkflowEvent[] = [];
+  await runWorkflow(replayKeyScript("Initial progress"), {
+    agent: first.runner,
+    persistLogs: false,
+    onEvent: (event: RuntimeAuthoredWorkflowEvent) => firstEvents.push(event),
+    onAgentJournal: (entry: JournalEntry) => journal.push(entry),
+  } as any);
+  assert.equal(first.state.calls, 1);
+
+  const second = countingAgent();
+  const secondEvents: RuntimeAuthoredWorkflowEvent[] = [];
+  await runWorkflow(replayKeyScript("Edited progress"), {
+    agent: second.runner,
+    persistLogs: false,
+    resumeJournal: new Map(journal.map((entry) => [entry.index, entry])),
+    onEvent: (event: RuntimeAuthoredWorkflowEvent) => secondEvents.push(event),
+  } as any);
+
+  assert.equal(second.state.calls, 0, "progress()/finding() replay keys do not affect agent() cache hashes");
+  assert.equal(secondEvents.filter((event) => event.kind === "progress").length, 1);
+  assert.notEqual(
+    secondEvents[0]?.replayKey,
+    firstEvents[0]?.replayKey,
+    "edited progress text creates a fresh event replay key without re-running the cached agent",
+  );
+});
 
 test("runWorkflow accumulates real per-agent usage (incl. cost + cache tokens)", async () => {
   const result = await runWorkflow(twoAgentScript, {

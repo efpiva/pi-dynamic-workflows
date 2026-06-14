@@ -8,10 +8,22 @@
 
 import type { ExtensionAPI, ExtensionUIContext, Theme } from "@earendil-works/pi-coding-agent";
 import { type Component, type TUI, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { classifyWorkflowAttention } from "./workflow-inspector.js";
 import type { ManagedRun, WorkflowManager } from "./workflow-manager.js";
 import type { WorkflowStorage } from "./workflow-saved.js";
 
-const RUN_EVENTS = ["agentStart", "agentEnd", "phase", "log", "complete", "error", "stopped", "paused", "resumed"];
+const RUN_EVENTS = [
+  "agentStart",
+  "agentEnd",
+  "phase",
+  "log",
+  "workflowEvent",
+  "complete",
+  "error",
+  "stopped",
+  "paused",
+  "resumed",
+];
 
 export interface TaskPanelOptions {
   storage?: WorkflowStorage;
@@ -42,6 +54,22 @@ function fitLine(line: string, width?: number): string {
   const maxWidth = Math.max(0, Math.floor(width));
   if (visibleWidth(line) <= maxWidth) return line;
   return truncateToWidth(line, maxWidth);
+}
+
+function formatLastEventAge(events: Array<{ runId?: string; timestamp?: number }>, runId: string, now: number): string {
+  let latest: number | undefined;
+  for (const event of events) {
+    if (event.runId && event.runId !== runId) continue;
+    if (typeof event.timestamp !== "number" || !Number.isFinite(event.timestamp)) continue;
+    latest = latest === undefined ? event.timestamp : Math.max(latest, event.timestamp);
+  }
+  if (latest === undefined) return "";
+  const ageMs = Math.max(0, now - latest);
+  const seconds = Math.floor(ageMs / 1000);
+  if (seconds < 60) return `last ${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `last ${minutes}m`;
+  return `last ${Math.floor(minutes / 60)}h`;
 }
 
 export function deliverText(run: ManagedRun): string {
@@ -106,17 +134,37 @@ export function installResultDelivery(pi: ExtensionAPI, manager: WorkflowManager
   });
 }
 
-export function renderPanel(manager: WorkflowManager, theme: Theme, width?: number): string[] {
+export function renderPanel(
+  manager: WorkflowManager,
+  theme: Theme,
+  width?: number,
+  options: { now?: number } = {},
+): string[] {
   const all = manager.listRuns();
   const active = all.filter((r) => r.status === "running" || r.status === "paused");
   if (!active.length) return [];
   const rows = active.map((r) => {
     const live = manager.getRun(r.runId);
     const agents = live?.snapshot.agents ?? r.agents;
+    const events = live?.snapshot.events ?? r.events ?? [];
     const done = agents.filter((a) => a.status === "done").length;
     const icon = r.status === "paused" ? "⏸" : "◆";
     const phase = live?.snapshot.currentPhase ? ` · ${live.snapshot.currentPhase}` : "";
-    return `  ${icon} ${r.workflowName}  ${done}/${agents.length} agents${phase}`;
+    const lastEvent = formatLastEventAge(events, r.runId, options.now ?? Date.now());
+    const attention = classifyWorkflowAttention({
+      runId: r.runId,
+      status: live?.status ?? r.status,
+      agents: r.agents,
+      events: r.events,
+      snapshot: {
+        runningCount: live?.snapshot.runningCount,
+        errorCount: live?.snapshot.errorCount,
+        agents: live?.snapshot.agents,
+        events: live?.snapshot.events,
+      },
+    });
+    const activity = lastEvent ? ` · ${lastEvent}` : "";
+    return `  ${attention.badge} ${icon} ${r.workflowName}  ${done}/${agents.length} agents${activity}${phase}`;
   });
   // Finished runs leave this live panel but are kept in the navigator. Tell the
   // user so a completed run doesn't look like it vanished.
@@ -124,8 +172,8 @@ export function renderPanel(manager: WorkflowManager, theme: Theme, width?: numb
   const hint = theme.fg(
     "dim",
     finished > 0
-      ? `  /workflows — open navigator (${finished} finished kept in history)`
-      : "  /workflows — open navigator",
+      ? `  Alt+W focus inspector · /workflows full navigator (${finished} finished kept in history)`
+      : "  Alt+W focus inspector · /workflows full navigator",
   );
   return [theme.bold(`Workflows running (${active.length}):`), ...rows, hint].map((line) => fitLine(line, width));
 }

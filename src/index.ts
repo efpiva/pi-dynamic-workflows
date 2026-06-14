@@ -90,6 +90,38 @@ export {
   WorkflowEditor,
   type WorkflowModeState,
 } from "./workflow-editor.js";
+export type { WorkflowEvent, WorkflowEventInput, WorkflowEventKind, WorkflowEventSeverity } from "./workflow-events.js";
+export {
+  appendWorkflowEvent,
+  createWorkflowEvent,
+  createWorkflowReplayKey,
+  HIGH_VALUE_WORKFLOW_EVENT_KINDS,
+  WORKFLOW_EVENT_DATA_JSON_MAX,
+  WORKFLOW_EVENT_MESSAGE_MAX,
+  WORKFLOW_EVENT_RETENTION_MAX,
+  workflowEventInputs,
+} from "./workflow-events.js";
+export type {
+  WorkflowInspectorAction,
+  WorkflowInspectorAgent,
+  WorkflowInspectorEvent,
+  WorkflowInspectorManagedRun,
+  WorkflowInspectorPersistedRun,
+  WorkflowInspectorRunView,
+  WorkflowInspectorSource,
+  WorkflowInspectorState,
+  WorkflowInspectorThemeLike,
+  WorkflowInspectorView,
+} from "./workflow-inspector.js";
+export {
+  buildWorkflowInspectorView,
+  createWorkflowInspectorState,
+  installWorkflowInspector,
+  keyToWorkflowInspectorAction,
+  reduceWorkflowInspectorState,
+  renderWorkflowInspector,
+  shouldShowWorkflowInspector,
+} from "./workflow-inspector.js";
 export type { ManagedRun, WorkflowManagerOptions } from "./workflow-manager.js";
 export { WorkflowManager } from "./workflow-manager.js";
 export type { WorkflowProjectPaths } from "./workflow-paths.js";
@@ -122,6 +154,18 @@ export {
   renderNavigator,
   type ViewKind,
 } from "./workflow-ui.js";
+export type {
+  WorkflowWatchdogManager,
+  WorkflowWatchdogOptions,
+  WorkflowWatchdogState,
+  WorkflowWatchdogThresholds,
+} from "./workflow-watchdog.js";
+export {
+  checkWorkflowWatchdog,
+  createWorkflowWatchdogState,
+  DEFAULT_WORKFLOW_WATCHDOG_THRESHOLDS,
+  installWorkflowWatchdog,
+} from "./workflow-watchdog.js";
 export { registerWorkflowModelsCommand } from "./workflows-models-command.js";
 export type { Worktree } from "./worktree.js";
 export { createWorktree, removeWorktree } from "./worktree.js";

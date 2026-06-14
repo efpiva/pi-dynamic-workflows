@@ -81,6 +81,54 @@ test(
 );
 
 test(
+  "createRunPersistence preserves optional workflow events and tolerates legacy states without events",
+  withTempCwd(async (cwd) => {
+    const rp = createRunPersistence(cwd);
+    const event = {
+      id: "eventful-run:000001",
+      runId: "eventful-run",
+      timestamp: 123,
+      kind: "phase",
+      severity: "info",
+      phase: "Plan",
+      title: "Plan",
+      message: "Entered Plan",
+    };
+    const state = {
+      runId: "eventful-run",
+      workflowName: "eventful",
+      script: "export const meta = { name: 'eventful', description: 'events' }",
+      status: "running",
+      phases: ["Plan"],
+      currentPhase: "Plan",
+      agents: [],
+      logs: [],
+      events: [event],
+      startedAt: "2024-01-01T00:00:00.000Z",
+      updatedAt: "2024-01-01T00:00:00.000Z",
+    } as PersistedRunState & { events: (typeof event)[] };
+
+    rp.save(state);
+    const loaded = rp.load("eventful-run") as (PersistedRunState & { events?: (typeof event)[] }) | null;
+    assert.deepEqual(loaded?.events, [event], "events round-trip with the persisted run when present");
+
+    rp.save({
+      runId: "legacy-no-events",
+      workflowName: "legacy",
+      script: "export const meta = { name: 'legacy', description: 'old shape' }",
+      status: "completed",
+      phases: [],
+      agents: [],
+      logs: [],
+      startedAt: "2024-01-01T00:00:00.000Z",
+      updatedAt: "2024-01-01T00:00:00.000Z",
+    });
+    const legacy = rp.load("legacy-no-events") as (PersistedRunState & { events?: unknown[] }) | null;
+    assert.equal(legacy?.events, undefined, "older persisted run shapes may omit events");
+  }),
+);
+
+test(
   "createRunPersistence save updates updatedAt",
   withTempCwd(async (cwd) => {
     const rp = createRunPersistence(cwd);

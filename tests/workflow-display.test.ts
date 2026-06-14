@@ -99,6 +99,60 @@ describe("renderWorkflowText", () => {
     assert.ok(text.includes("inventory"), "should contain inventory");
   });
 
+  it("renders legacy snapshots that do not yet have events", async () => {
+    const { createWorkflowSnapshot, renderWorkflowText } = await loadDisplay();
+    const snap = createWorkflowSnapshot(fakeMeta("legacy"));
+
+    assert.doesNotThrow(() => renderWorkflowText(snap), "events are optional for older snapshots");
+  });
+
+  it("renders a low-risk recent workflow event feed without requiring the pinned inspector shell", async () => {
+    const { createWorkflowSnapshot, renderWorkflowLines } = await loadDisplay();
+    const snap = createWorkflowSnapshot(fakeMeta("eventful", "d", ["Plan", "Verify"])) as ReturnType<
+      typeof createWorkflowSnapshot
+    > & {
+      events: Array<{
+        id: string;
+        runId: string;
+        timestamp: number;
+        kind: string;
+        severity?: string;
+        title?: string;
+        message: string;
+        phase?: string;
+      }>;
+    };
+    snap.events = [
+      {
+        id: "run-feed:000001",
+        runId: "run-feed",
+        timestamp: 100,
+        kind: "phase",
+        title: "Plan",
+        phase: "Plan",
+        message: "Entered Plan",
+      },
+      {
+        id: "run-feed:000002",
+        runId: "run-feed",
+        timestamp: 200,
+        kind: "finding",
+        severity: "warning",
+        title: "Auth gap",
+        phase: "Verify",
+        message: "Route X lacks an auth guard",
+      },
+    ];
+
+    const text = renderWorkflowLines(snap).join("\n");
+
+    assert.match(text, /Recent events/, "workflow display exposes the Slice 1 event feed in an existing surface");
+    assert.match(text, /Plan/);
+    assert.match(text, /Entered Plan/);
+    assert.match(text, /Auth gap/);
+    assert.match(text, /Route X lacks an auth guard/);
+  });
+
   it("shows agent count and done count", async () => {
     const { createWorkflowSnapshot, renderWorkflowText, recomputeWorkflowSnapshot } = await loadDisplay();
     const snap = recomputeWorkflowSnapshot(createWorkflowSnapshot(fakeMeta()));

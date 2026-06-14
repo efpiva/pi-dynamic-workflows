@@ -15,6 +15,16 @@ import {
   type RunStatus,
 } from "./run-persistence.js";
 import { type JournalEntry, parseWorkflowScript, runWorkflow, type WorkflowRunResult } from "./workflow.js";
+import {
+  appendWorkflowEvent,
+  createWorkflowEvent,
+  normalizeWorkflowEventInput,
+  type WorkflowEvent,
+  type WorkflowEventInput,
+  workflowEventInputs,
+} from "./workflow-events.js";
+
+type RuntimeAuthoredWorkflowEvent = WorkflowEventInput & { replayed?: boolean };
 
 export interface ManagedRun {
   runId: string;
@@ -29,6 +39,8 @@ export interface ManagedRun {
   args?: unknown;
   /** Accumulated agent results for resume (deterministic call index -> result). */
   journal: JournalEntry[];
+  /** Next host-owned workflow event sequence number for this run. */
+  nextEventSequence?: number;
   /** Cross-process execution lease for this run, when it is actively executing. */
   lease?: RunLease;
   /**
@@ -162,12 +174,15 @@ export class WorkflowManager extends EventEmitter {
         runningCount: 0,
         doneCount: 0,
         errorCount: 0,
+        events: [],
+        runId,
       },
       controller,
       startedAt: new Date(),
       script,
       args,
       journal: [],
+      nextEventSequence: 1,
       background: true,
       lease,
     };
@@ -186,6 +201,7 @@ export class WorkflowManager extends EventEmitter {
         phases: managed.snapshot.phases,
         agents: [],
         logs: [],
+        events: managed.snapshot.events,
         startedAt: managed.startedAt.toISOString(),
         updatedAt: managed.startedAt.toISOString(),
       });
@@ -227,8 +243,9 @@ export class WorkflowManager extends EventEmitter {
   /** Build a fresh managed run with an empty snapshot. */
   private createManaged(script: string, args?: unknown): ManagedRun {
     const parsed = parseWorkflowScript(script);
+    const runId = generateRunId();
     return {
-      runId: generateRunId(),
+      runId,
       status: "running",
       snapshot: {
         name: parsed.meta.name,
@@ -240,12 +257,15 @@ export class WorkflowManager extends EventEmitter {
         runningCount: 0,
         doneCount: 0,
         errorCount: 0,
+        events: [],
+        runId,
       },
       controller: new AbortController(),
       startedAt: new Date(),
       script,
       args,
       journal: [],
+      nextEventSequence: 1,
       background: false,
     };
   }
@@ -279,28 +299,39 @@ export class WorkflowManager extends EventEmitter {
         loadSavedWorkflow: this.loadSavedWorkflow,
         resumeJournal,
         resumeFromRunId: resumeJournal ? managed.runId : undefined,
+        onEvent: (event: RuntimeAuthoredWorkflowEvent) => {
+          this.recordWorkflowEvent(managed, event);
+          progress();
+        },
         onAgentJournal: (entry) => {
           // Append (crash-safe-ish): keep the latest entry per index, then persist.
           managed.journal = managed.journal.filter((e) => e.index !== entry.index);
           managed.journal.push(entry);
           this.persistRun(managed);
         },
-        onLog: (message) => {
+        onLog: (message, metadata) => {
           managed.snapshot.logs.push(message);
           this.emit("log", { runId: managed.runId, message });
+          const eventInput = managed.snapshot.currentPhase
+            ? workflowEventInputs.progress(managed.snapshot.currentPhase, message, { source: "log" })
+            : workflowEventInputs.progress(message, undefined, { source: "log" });
+          this.recordWorkflowEvent(managed, metadata?.replayed ? { ...eventInput, replayed: true } : eventInput);
           progress();
         },
-        onPhase: (title) => {
+        onPhase: (title, metadata) => {
           managed.snapshot.currentPhase = title;
           if (!managed.snapshot.phases.includes(title)) {
             managed.snapshot.phases.push(title);
           }
           this.emit("phase", { runId: managed.runId, title });
+          const eventInput = workflowEventInputs.phase(title, { message: `Entered ${title}` });
+          this.recordWorkflowEvent(managed, metadata?.replayed ? { ...eventInput, replayed: true } : eventInput);
           progress();
         },
         onAgentStart: (event) => {
+          const agentId = managed.snapshot.agents.length + 1;
           managed.snapshot.agents.push({
-            id: managed.snapshot.agents.length + 1,
+            id: agentId,
             label: event.label,
             phase: event.phase,
             prompt: event.prompt,
@@ -308,6 +339,19 @@ export class WorkflowManager extends EventEmitter {
             model: event.model,
           });
           this.emit("agentStart", { runId: managed.runId, ...event });
+          if (!event.replayed) {
+            this.recordWorkflowEvent(
+              managed,
+              workflowEventInputs.agent({
+                label: event.label,
+                status: "running",
+                phase: event.phase,
+                agentId,
+                prompt: event.prompt,
+                model: event.model,
+              }),
+            );
+          }
           progress();
         },
         onAgentEnd: (event) => {
@@ -324,6 +368,22 @@ export class WorkflowManager extends EventEmitter {
             if (event.model) agent.model = event.model;
           }
           this.emit("agentEnd", { runId: managed.runId, ...event });
+          if (!event.replayed) {
+            const status = event.result === null ? "error" : "done";
+            this.recordWorkflowEvent(
+              managed,
+              workflowEventInputs.agent({
+                label: event.label,
+                status,
+                phase: event.phase,
+                agentId: agent?.id,
+                model: event.model,
+                tokens: event.tokens,
+                error: event.error,
+                resultPreview: preview(event.result),
+              }),
+            );
+          }
           progress();
         },
         onAgentHistory: (event) => {
@@ -381,6 +441,45 @@ export class WorkflowManager extends EventEmitter {
     }
   }
 
+  appendHostWorkflowEvent(runId: string, input: WorkflowEventInput): WorkflowEvent | undefined {
+    if (input.kind !== "watchdog" && input.kind !== "narrator") return undefined;
+    const managed = this.runs.get(runId);
+    if (!managed) return undefined;
+    return this.recordWorkflowEvent(managed, input);
+  }
+
+  private recordWorkflowEvent(managed: ManagedRun, input: RuntimeAuthoredWorkflowEvent): WorkflowEvent {
+    const { replayed, ...rawEventInput } = input;
+    const eventInput = normalizeWorkflowEventInput(rawEventInput);
+    const replayedPrefixEvent = replayed ? this.findReplayPrefixAuthoredEvent(managed, eventInput) : undefined;
+    if (replayedPrefixEvent) return replayedPrefixEvent;
+
+    const sequence = managed.nextEventSequence ?? this.nextWorkflowEventSequence(managed.snapshot.events);
+    managed.nextEventSequence = sequence + 1;
+    const event = createWorkflowEvent(managed.runId, sequence, eventInput);
+    managed.snapshot.events = appendWorkflowEvent(managed.snapshot.events, event);
+    this.emit("workflowEvent", event);
+    this.persistRun(managed);
+    return event;
+  }
+
+  private findReplayPrefixAuthoredEvent(managed: ManagedRun, input: WorkflowEventInput): WorkflowEvent | undefined {
+    if ((input.kind !== "phase" && input.kind !== "progress" && input.kind !== "finding") || !input.replayKey) {
+      return undefined;
+    }
+    return (managed.snapshot.events ?? []).find(
+      (event) => event.kind === input.kind && event.replayKey === input.replayKey,
+    );
+  }
+
+  private nextWorkflowEventSequence(events: WorkflowEvent[] | undefined): number {
+    const lastSequence = (events ?? []).reduce((max, event) => {
+      const sequence = Number(event.id.split(":").at(-1));
+      return Number.isFinite(sequence) ? Math.max(max, sequence) : max;
+    }, 0);
+    return lastSequence + 1;
+  }
+
   private releaseRunLease(managed: ManagedRun): void {
     if (!managed.lease) return;
     this.persistence.releaseRunLease(managed.lease);
@@ -407,6 +506,7 @@ export class WorkflowManager extends EventEmitter {
           endedAt: new Date().toISOString(),
         })),
         logs: managed.snapshot.logs,
+        events: managed.snapshot.events,
         result: managed.result?.result,
         tokenUsage: managed.snapshot.tokenUsage
           ? {
@@ -469,18 +569,22 @@ export class WorkflowManager extends EventEmitter {
       snapshot: {
         name: persisted.workflowName,
         phases: persisted.phases ?? [],
+        currentPhase: persisted.currentPhase,
         logs: persisted.logs ?? [],
         agents: [],
         agentCount: 0,
         runningCount: 0,
         doneCount: 0,
         errorCount: 0,
+        events: persisted.events ?? [],
+        runId,
       },
       controller,
       startedAt: new Date(),
       script: persisted.script,
       args: persisted.args,
       journal: persisted.journal ?? [],
+      nextEventSequence: this.nextWorkflowEventSequence(persisted.events),
       background: true,
       lease,
     };

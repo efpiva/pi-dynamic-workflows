@@ -203,6 +203,7 @@ function persistedToSnapshot(p: PersistedRunState): WorkflowSnapshot {
     doneCount: p.agents.filter((a) => a.status === "done").length,
     errorCount: p.agents.filter((a) => a.status === "error").length,
     tokenUsage: p.tokenUsage ? { ...p.tokenUsage } : undefined,
+    events: p.events,
     runId: p.runId,
   };
 }

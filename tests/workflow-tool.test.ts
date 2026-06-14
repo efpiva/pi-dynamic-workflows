@@ -56,6 +56,17 @@ test("createWorkflowTool has promptGuidelines array", () => {
   assert.ok(tool.promptGuidelines.length > 5, "should have several guidelines");
 });
 
+test("createWorkflowTool promptGuidelines advertise sparse progress() and finding() globals", () => {
+  const tool = createWorkflowTool();
+  const all = tool.promptGuidelines.join("\n");
+
+  assert.match(all, /progress\(message\)|progress\(stage, message, data\)|progress\(/i);
+  assert.match(all, /finding\(input\)|finding\(/i);
+  assert.match(all, /sparse|meaningful/i, "guidelines should discourage noisy breadcrumbs");
+  assert.match(all, /evidence[- ]grounded|evidence/i, "finding updates should be grounded in evidence");
+  assert.match(all, /Every workflow must call agent\(\) at least once/i, "agent() requirement remains visible");
+});
+
 test("createWorkflowTool promptGuidelines mention model routing", () => {
   const tool = createWorkflowTool();
   const all = tool.promptGuidelines.join(" ");

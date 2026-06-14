@@ -17,6 +17,12 @@ import { DEFAULT_AGENT_TIMEOUT_MS, MAX_AGENTS_PER_RUN, MAX_CONCURRENCY } from ".
 import { WorkflowError, WorkflowErrorCode, wrapError } from "./errors.js";
 import { createWorkflowLogger } from "./logger.js";
 import { parseModelRoutingFromMeta, resolveModelForPhase } from "./model-routing.js";
+import {
+  createWorkflowReplayKey,
+  normalizeWorkflowEventInput,
+  type WorkflowEventInput,
+  workflowEventInputs,
+} from "./workflow-events.js";
 import { createWorktree, removeWorktree, type Worktree } from "./worktree.js";
 
 export interface WorkflowMetaPhase {
@@ -92,9 +98,11 @@ export interface WorkflowRunOptions extends WorkflowAgentOptions {
    * default (and journals it), so a detached/background run never hangs.
    */
   confirm?: (promptText: string, options: CheckpointOptions) => Promise<unknown>;
-  onLog?: (message: string) => void;
-  onPhase?: (title: string) => void;
-  onAgentStart?: (event: { label: string; phase?: string; prompt: string; model?: string }) => void;
+  onLog?: (message: string, metadata?: { replayed?: boolean }) => void;
+  /** Runtime-authored progress/finding event input. Host stamping belongs to WorkflowManager. */
+  onEvent?: (event: WorkflowEventInput & { replayed?: boolean }) => void;
+  onPhase?: (title: string, metadata?: { replayed?: boolean }) => void;
+  onAgentStart?: (event: { label: string; phase?: string; prompt: string; model?: string; replayed?: boolean }) => void;
   onAgentEnd?: (event: {
     label: string;
     phase?: string;
@@ -105,6 +113,7 @@ export interface WorkflowRunOptions extends WorkflowAgentOptions {
     error?: string;
     errorCode?: WorkflowErrorCode;
     recoverable?: boolean;
+    replayed?: boolean;
   }) => void;
   onAgentHistory?: (event: { label: string; phase?: string; history: AgentHistoryEntry[] }) => void;
   onTokenUsage?: (usage: {
@@ -194,6 +203,8 @@ interface RuntimeState {
   phases: string[];
   /** Monotonic, assigned at lexical agent() call time — the stable resume key. */
   callSeq: number;
+  /** Monotonic authored progress()/finding() operation sequence for replay keys. */
+  authoredEventSeq: number;
   /**
    * Index of the first call that missed the resume journal (changed or new).
    * Longest-unchanged-prefix resume: a cached result is replayed only while
@@ -273,6 +284,7 @@ export async function runWorkflow<T = unknown>(
     currentPhase: meta.phases?.[0]?.title,
     phaseBudgets: new Map(),
     callSeq: 0,
+    authoredEventSeq: 0,
     firstMiss: Number.POSITIVE_INFINITY,
   };
 
@@ -291,10 +303,13 @@ export async function runWorkflow<T = unknown>(
   };
   const limiter = shared.limiter;
 
+  const replayMetadata = (): { replayed: true } | undefined =>
+    options.resumeJournal && state.firstMiss === Number.POSITIVE_INFINITY ? { replayed: true } : undefined;
+
   const log = (message: string) => {
     const text = String(message);
     state.logs.push(text);
-    logger.log(text);
+    logger.log(text, replayMetadata());
   };
 
   const phase = (title: string, phaseOptions?: { budget?: number }) => {
@@ -306,7 +321,7 @@ export async function runWorkflow<T = unknown>(
     if (typeof phaseOptions?.budget === "number" && phaseOptions.budget > 0) {
       state.phaseBudgets.set(title, { budget: phaseOptions.budget, startSpent: shared.spent, warned: false });
     }
-    options.onPhase?.(title);
+    options.onPhase?.(title, replayMetadata());
   };
 
   const budget = Object.freeze({
@@ -319,6 +334,41 @@ export async function runWorkflow<T = unknown>(
     if (options.signal?.aborted) {
       throw new WorkflowError("workflow aborted", WorkflowErrorCode.WORKFLOW_ABORTED, { recoverable: true });
     }
+  };
+
+  const emitAuthoredEvent = (input: WorkflowEventInput) => {
+    throwIfAborted();
+    const phaseAwareInput: WorkflowEventInput =
+      input.phase || !state.currentPhase ? input : { ...input, phase: state.currentPhase };
+    const operationSeq = state.authoredEventSeq++;
+    const replayKey = phaseAwareInput.replayKey ?? `event:${operationSeq}:${createWorkflowReplayKey(phaseAwareInput)}`;
+    const event = normalizeWorkflowEventInput({ ...phaseAwareInput, replayKey });
+    options.onEvent?.({
+      ...event,
+      ...(options.resumeJournal && state.firstMiss === Number.POSITIVE_INFINITY ? { replayed: true } : {}),
+    });
+  };
+
+  const progress = (...progressArgs: unknown[]) => {
+    if (progressArgs.length === 0) throw new TypeError("progress(message) requires a message");
+    const input =
+      progressArgs.length >= 2
+        ? workflowEventInputs.progress(String(progressArgs[0]), String(progressArgs[1]), progressArgs[2])
+        : workflowEventInputs.progress(String(progressArgs[0]));
+    emitAuthoredEvent(input);
+  };
+
+  const finding = (input: unknown) => {
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      throw new TypeError("finding(input) requires an object input");
+    }
+    const findingInput = input as Parameters<typeof workflowEventInputs.finding>[0];
+    emitAuthoredEvent(
+      workflowEventInputs.finding({
+        ...findingInput,
+        phase: findingInput.phase ?? state.currentPhase,
+      }),
+    );
   };
 
   const agent = async (prompt: string, agentOptions: AgentOptions = {}) => {
@@ -405,8 +455,15 @@ export async function runWorkflow<T = unknown>(
     const hashMatches = cached != null && cached.hash === callHash;
     const cachedEmptyOutput = hashMatches && isEmptyTextAgentResult(cached.result, agentOptions.schema);
     if (hashMatches && !cachedEmptyOutput && callIndex < state.firstMiss) {
-      options.onAgentStart?.({ label, phase: assignedPhase, prompt, model: displayModel });
-      options.onAgentEnd?.({ label, phase: assignedPhase, result: cached.result, tokens: 0, model: displayModel });
+      options.onAgentStart?.({ label, phase: assignedPhase, prompt, model: displayModel, replayed: true });
+      options.onAgentEnd?.({
+        label,
+        phase: assignedPhase,
+        result: cached.result,
+        tokens: 0,
+        model: displayModel,
+        replayed: true,
+      });
       return cached.result;
     }
     // A genuine miss (no journal entry, or the hash changed) marks where the
@@ -811,6 +868,8 @@ export async function runWorkflow<T = unknown>(
     gate,
     checkpoint,
     log,
+    progress,
+    finding,
     phase,
     args: options.args,
     cwd: options.cwd ?? process.cwd(),

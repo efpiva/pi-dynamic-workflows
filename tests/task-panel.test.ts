@@ -3,10 +3,17 @@ import { EventEmitter } from "node:events";
 import { before, describe, it } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
+import { createWorkflowEvent, workflowEventInputs } from "../src/workflow-events.js";
 
 type TaskPanelModule = {
   installResultDelivery: (pi: ExtensionAPI, manager: unknown) => void;
   installTaskPanel: (pi: ExtensionAPI | null, manager: unknown, ui: unknown) => void;
+  renderPanel: (
+    manager: unknown,
+    theme: { fg(color: string, text: string): string; bold(text: string): string },
+    width?: number,
+    options?: { now?: number },
+  ) => string[];
 };
 
 // Loaded once before all tests
@@ -281,6 +288,47 @@ describe("installTaskPanel", () => {
     assert.equal(registeredPlacement, "belowEditor");
   });
 
+  it("subscribes to workflowEvent so event-only updates refresh the compact panel", () => {
+    const manager = new EventEmitter() as ReturnType<typeof EventEmitter> & {
+      getRun: (...args: unknown[]) => unknown;
+      listRuns: () => unknown[];
+    };
+    manager.getRun = () => undefined;
+    manager.listRuns = () => [
+      {
+        runId: "a",
+        workflowName: "event_only_refresh",
+        status: "running",
+        agents: [{ status: "running" }],
+        logs: [],
+        events: [{ runId: "a", timestamp: 1000, kind: "finding", severity: "warning", message: "new event" }],
+      },
+    ];
+
+    let factory:
+      | ((
+          tui: { requestRender(): void },
+          theme: { fg(color: string, text: string): string; bold(text: string): string },
+        ) => { render(width: number): string[]; dispose?: () => void })
+      | undefined;
+    const ui = {
+      setWidget: (_name: string, registeredFactory: typeof factory) => {
+        factory = registeredFactory;
+      },
+    };
+    const theme = { fg: (_c: string, t: string) => t, bold: (t: string) => t };
+    let renderRequests = 0;
+
+    mod.installTaskPanel(null, manager, ui);
+    const component = factory?.({ requestRender: () => renderRequests++ }, theme);
+
+    assert.ok(manager.listenerCount("workflowEvent") > 0, "workflowEvent must be a compact-panel refresh source");
+    manager.emit("workflowEvent", { runId: "a" });
+    assert.equal(renderRequests, 1, "workflowEvent refreshes without legacy lifecycle events");
+    component?.dispose?.();
+    assert.equal(manager.listenerCount("workflowEvent"), 0, "dispose removes the workflowEvent listener");
+  });
+
   it("passes the render width through to the task panel", () => {
     const manager = new EventEmitter() as ReturnType<typeof EventEmitter> & {
       getRun: (...args: unknown[]) => unknown;
@@ -323,6 +371,250 @@ describe("installTaskPanel", () => {
 
 describe("renderPanel", () => {
   const theme = { fg: (_c: string, t: string) => t, bold: (t: string) => t };
+
+  it("shows last event age, attention badge, and Alt+W inspector hint in the compact panel", () => {
+    const manager = {
+      listRuns: () => [
+        {
+          runId: "a",
+          workflowName: "risky_workflow",
+          status: "running",
+          agents: [{ status: "done" }, { status: "running" }],
+          logs: [],
+          events: [{ runId: "a", timestamp: 10_000, kind: "phase", severity: "info", message: "Review" }],
+        },
+      ],
+      getRun: () => ({
+        snapshot: {
+          currentPhase: "Review",
+          agents: [{ status: "done" }, { status: "running" }],
+          events: [
+            {
+              runId: "a",
+              timestamp: 15_000,
+              kind: "finding",
+              severity: "warning",
+              title: "Auth gap",
+              message: "Needs review",
+            },
+          ],
+        },
+      }),
+    };
+
+    const lines = mod.renderPanel(manager, theme, 96, { now: 20_000 });
+    const text = lines.join("\n");
+
+    assert.match(text, /! .*risky_workflow/, "warning events render as an attention badge");
+    assert.match(text, /1\/2 agents/);
+    assert.match(text, /Review/);
+    assert.match(text, /last 5s/, "last-event age comes from existing workflow events");
+    assert.match(text, /Alt\+W focus inspector/);
+    assert.match(text, /\/workflows full navigator/);
+  });
+
+  it("keeps low, info, and success findings in compact activity without warning badges", () => {
+    const cases = [
+      {
+        label: "low",
+        event: createWorkflowEvent(
+          "a",
+          1,
+          workflowEventInputs.finding({ title: "Documentation nit", message: "Optional clarity", severity: "low" }),
+          18_000,
+        ),
+      },
+      {
+        label: "info",
+        event: { runId: "a", timestamp: 18_000, kind: "finding", severity: "info", message: "FYI" },
+      },
+      {
+        label: "success",
+        event: { runId: "a", timestamp: 18_000, kind: "finding", severity: "success", message: "Looks good" },
+      },
+    ];
+
+    for (const { label, event } of cases) {
+      const manager = {
+        listRuns: () => [
+          {
+            runId: "a",
+            workflowName: `${label}_finding_workflow`,
+            status: "running",
+            agents: [{ status: "done" }, { status: "running" }],
+            logs: [],
+            events: [],
+          },
+        ],
+        getRun: () => ({
+          snapshot: {
+            currentPhase: "Review",
+            agents: [{ status: "done" }, { status: "running" }],
+            events: [event],
+          },
+        }),
+      };
+
+      const text = mod.renderPanel(manager, theme, 96, { now: 20_000 }).join("\n");
+
+      assert.doesNotMatch(text, /! .*finding_workflow/, `${label} findings should not raise warning attention`);
+      assert.match(text, /● .*finding_workflow/, `${label} findings keep the compact row active`);
+      assert.match(text, /last 2s/, `${label} findings still drive compact activity age`);
+    }
+  });
+
+  it("raises compact attention for warning, error, high, and critical findings", () => {
+    const cases = [
+      {
+        label: "warning",
+        event: { runId: "a", timestamp: 18_000, kind: "finding", severity: "warning", message: "Risk" },
+      },
+      {
+        label: "error",
+        event: { runId: "a", timestamp: 18_000, kind: "finding", severity: "error", message: "Failure" },
+      },
+      {
+        label: "high",
+        event: createWorkflowEvent(
+          "a",
+          1,
+          workflowEventInputs.finding({ title: "Risk", message: "High severity finding", severity: "high" }),
+          18_000,
+        ),
+      },
+      {
+        label: "critical",
+        event: createWorkflowEvent(
+          "a",
+          1,
+          workflowEventInputs.finding({ title: "Critical", message: "Critical finding", severity: "critical" }),
+          18_000,
+        ),
+      },
+    ];
+
+    for (const { label, event } of cases) {
+      const manager = {
+        listRuns: () => [
+          {
+            runId: "a",
+            workflowName: `${label}_finding_workflow`,
+            status: "running",
+            agents: [{ status: "done" }, { status: "running" }],
+            logs: [],
+            events: [],
+          },
+        ],
+        getRun: () => ({
+          snapshot: {
+            currentPhase: "Review",
+            agents: [{ status: "done" }, { status: "running" }],
+            events: [event],
+          },
+        }),
+      };
+
+      const text = mod.renderPanel(manager, theme, 96, { now: 20_000 }).join("\n");
+
+      assert.match(text, /! .*finding_workflow/, `${label} findings should raise compact attention`);
+      assert.match(text, /last 2s/, `${label} findings still drive compact activity age`);
+    }
+  });
+
+  it("uses workflow-authored progress and finding events for compact status without narrator/watchdog behavior", () => {
+    const manager = {
+      listRuns: () => [
+        {
+          runId: "a",
+          workflowName: "authored_events_workflow",
+          status: "running",
+          agents: [{ status: "done" }, { status: "running" }],
+          logs: [],
+          events: [{ runId: "a", timestamp: 12_000, kind: "progress", severity: "info", message: "Comparing reports" }],
+        },
+      ],
+      getRun: () => ({
+        snapshot: {
+          currentPhase: "Recon",
+          agents: [{ status: "done" }, { status: "running" }],
+          events: [
+            { runId: "a", timestamp: 14_000, kind: "progress", severity: "info", message: "Comparing reports" },
+            {
+              runId: "a",
+              timestamp: 18_000,
+              kind: "finding",
+              severity: "warning",
+              title: "Auth gap",
+              message: "Needs review",
+            },
+          ],
+        },
+      }),
+    };
+
+    const text = mod.renderPanel(manager, theme, 96, { now: 20_000 }).join("\n");
+
+    assert.match(text, /! .*authored_events_workflow/, "workflow-authored findings raise compact attention");
+    assert.match(text, /last 2s/, "workflow-authored events drive the last-event age");
+    assert.match(text, /Recon/);
+    assert.match(text, /Alt\+W focus inspector/);
+    assert.doesNotMatch(text, /narrator|watchdog|idle threshold|restart/i);
+  });
+
+  it("keeps compact attention and hint lines width-safe", () => {
+    const manager = {
+      listRuns: () => [
+        {
+          runId: "a",
+          workflowName: "handle_gh_issues_11_12_中文_🙂_very_long_workflow_name",
+          status: "running",
+          agents: [{ status: "done" }, { status: "running" }],
+          logs: [],
+          events: [
+            {
+              runId: "a",
+              timestamp: 10_000,
+              kind: "watchdog",
+              severity: "warning",
+              message: "No events for a while",
+            },
+          ],
+        },
+      ],
+      getRun: () => ({
+        snapshot: {
+          currentPhase: "Issue implementation phase with a very long suffix",
+          agents: [{ status: "done" }, { status: "running" }],
+          events: [
+            {
+              runId: "a",
+              timestamp: 15_000,
+              kind: "watchdog",
+              severity: "warning",
+              message: "No events for a while",
+            },
+          ],
+        },
+      }),
+    };
+
+    const fullLines = mod.renderPanel(manager, theme, 96, { now: 20_000 });
+    const fullText = fullLines.join("\n");
+    assert.match(fullText, /!/, "full-width compact row includes the attention badge before truncation");
+    assert.match(fullText, /last 5s/, "full-width compact row includes last-event age before truncation");
+    assert.match(fullText, /Alt\+W focus inspector/, "full-width compact hint includes the inspector shortcut");
+
+    const lines = mod.renderPanel(manager, theme, 42, { now: 20_000 });
+
+    assert.ok(lines.length > 0, "panel should render active runs with attention metadata");
+    assert.ok(
+      lines.some((line) => line.includes("...")),
+      "at least one compact line should be truncated",
+    );
+    for (const line of lines) {
+      assert.ok(visibleWidth(line) <= 42, `line exceeds width: ${visibleWidth(line)} > 42`);
+    }
+  });
 
   it("hints that finished runs are kept in /workflows history", async () => {
     const { renderPanel } = await import("../src/task-panel.js");
